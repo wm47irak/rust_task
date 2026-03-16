@@ -1,0 +1,17 @@
+দুটো সমস্যার root cause একটাই — egui-level manual resize loop যেটা প্রতি 33ms-এ `set_outer_position` + `request_inner_size` call করে। Chrome/Notepad shake করে না কারণ তারা OS-native `WM_NCHITTEST → HTLEFT/HTRIGHT` ব্যবহার করে যেটা তোমার `native_drag` module-এ already আছে। কিন্তু তোমার egui render function সেটাকে bypass করে নিজেই manual loop চালায়।
+
+**Fix:** Manual resize loop সম্পূর্ণ মুছে `drag_resize_window()` দিয়ে replace করো, আর `MIN_WINDOW_SIZE` meaningful value দাও।এখন targeted fix লিখছি:৭টা targeted change, প্রতিটার exact location বলা আছে। কিন্তু সবচেয়ে গুরুত্বপূর্ণ দুটো এখানে summarize করছি:
+
+---
+
+**শাকিং-এর কারণ ও সমাধান:**
+
+তোমার `native_drag` module ইতিমধ্যে correct কাজ করে — `WM_NCHITTEST` থেকে `HTLEFT/HTTOP` ইত্যাদি return করে, OS নিজেই resize handle করে। কিন্তু egui render function-এ আলাদা একটা loop আছে যেটা প্রতি 33ms-এ `get_global_cursor()` call করে, তারপর `set_outer_position()` + `request_inner_size()` call করে। এই দুটো system একসাথে চললে window "fight" করে → shaking।
+
+**Change 5** সেই পুরো 60-line manual loop মুছে দেয় এবং শুধু `window.drag_resize_window(dir)` রাখে।
+
+---
+
+**Zero-resize সমস্যার কারণ:**
+
+`MIN_WINDOW_SIZE = (1, 1)` মানে OS minimum 1×1 pixel। আর `native_drag`-এ `client_w > (2.0 * border)` check শুধু 16px-এর নিচে stop করে। **Change 1** minimum 320×160 করে দেয় — OS নিজেই এর নিচে যাবে না, ওপর/নিচ/বাম/ডান সব দিক থেকে সমানভাবে।

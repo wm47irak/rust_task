@@ -1,0 +1,24 @@
+মূল সমস্যা এবং সমাধান এক লাইনে:
+
+**`with_decorations(false)` → DWM বন্ধ → shaky**
+**`with_decorations(true)` + `WM_NCCALCSIZE=0` → DWM চালু + title bar লুকানো → smooth ✓**
+
+## তিনটা জিনিস করতে হবে
+
+**১. Window creation-এ পরিবর্তন:**
+```rust
+.with_decorations(true)   // false থেকে true
+.with_transparent(false)  // true থেকে false
+```
+
+**২. `wnd_proc`-এ `WM_NCCALCSIZE` handler যোগ করো** (WM_ERASEBKGND-এর পরে):
+```rust
+const WM_NCCALCSIZE: u32 = 0x0083;
+if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+    return LRESULT(0);  // Client area = full window, title bar লুকিয়ে যাবে
+}
+```
+
+**৩. `resumed()`-এ WS_THICKFRAME/WS_CAPTION manipulation block সম্পূর্ণ DELETE করো।**
+
+এটাই Chrome, VS Code, Discord-এর technique। Title bar আসলে remove হয় না — আমাদের egui pixels তার উপরে paint করে, কিন্তু DWM-এর compositing চালু থাকে বলে resize smooth হয়।

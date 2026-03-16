@@ -1,0 +1,30 @@
+Here's the complete AI coding prompt plus the key code fixes:এখানে দুটো ফাইল আছে। প্রথমটা AI coding tool-এর জন্য সম্পূর্ণ prompt, দ্বিতীয়টা actual code patch। নিচে আসল সমস্যার ব্যাখ্যা:
+
+---
+
+## মূল কারণ — কেন TV-র মতো ঝাঁকুনি হয়
+
+**সমস্যা ১ (সবচেয়ে গুরুত্বপূর্ণ): `SWP_NOCOPYBITS` না থাকা**
+
+Windows resize করার সময় পুরনো pixels-গুলো নতুন size-এ `BitBlt` করে কপি করে নেয় — WM_PAINT আসার আগেই। এই কপি করা pixelগুলো stretched বা smeared দেখায়, ঠিক সেই TV ঝাঁকুনির মতো। `WM_WINDOWPOSCHANGING`-এ `SWP_NOCOPYBITS` flag যোগ করলে Windows এই কপিটা skip করে সরাসরি WM_PAINT-এ যায়।
+
+**সমস্যা ২: Direct Render Bridge — UB (Undefined Behavior)**
+
+নতুন version-এ `*mut AppRunner` raw pointer window property-তে store করে `wndproc` থেকে `render()` call করা হচ্ছে। এটা re-entrancy bug — event loop stack-এ থাকা অবস্থায় আবার render() ঢোকে, Rust এটা allow করে না। এটা বন্ধ করতে হবে।
+
+**সমস্যা ৩: `Resized` event-এ immediate render না করা**
+
+Resized event আসার পর `request_redraw()` দিলে পরের frame-এ render হয় — কিন্তু ততক্ষণে Windows একটা blank frame দেখায়। সরাসরি `self.render(window)` call করলে সেই gap বন্ধ হয়।
+
+## তিনটা লাইনের সারাংশ
+
+```rust
+// wndproc-এ এটা যোগ করো (TV bump fix):
+if msg == WM_WINDOWPOSCHANGING { (&mut *(lparam.0 as *mut WINDOWPOS)).flags |= SWP_NOCOPYBITS; }
+
+// Resized event-এ immediate render (blank frame fix):
+WindowEvent::Resized(size) => { render_state.resize(w,h); self.render(window); }
+
+// WM_GETMINMAXINFO-তে zero করো (resize-to-zero fix):
+if msg == WM_GETMINMAXINFO { (*mmi).pt_min_track_size = [0, 0]; return LRESULT(0); }
+```
