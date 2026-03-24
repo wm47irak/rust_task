@@ -1,0 +1,17 @@
+**/target/
+**/*.rs.bk
+# WASM/Trunk artifacts
+**/dist/
+**/.trunk/
+**/wasm-bindgen-main/
+debug.log
+
+# Environment files with secrets
+backend/.env
+.env
+
+# User settings
+settings.json
+
+# Build artifacts
+Cargo.lock
