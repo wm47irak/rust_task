@@ -3050,6 +3050,21 @@ fn render_quote_card(
             // If text is clicked, load this card into input fields
             if out.response.clicked() && !is_new_quote {
                 let i = idx.unwrap();
+                
+                // IMPORTANT: If user was typing new text (not editing an existing quote),
+                // save it as a new card BEFORE switching to edit the clicked card
+                // BUT only if it's different from the card being clicked
+                if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
+                    // Check if the text being typed is different from the card being clicked
+                    let is_different = state.main_text_input != state.quotes[i].main_text 
+                                    || state.sub_text_input != state.quotes[i].sub_text;
+                    if is_different {
+                        let main = state.main_text_input.clone();
+                        let sub = state.sub_text_input.clone();
+                        state.add_quote(main, sub);
+                    }
+                }
+                
                 // Load this card's text into input fields
                 state.main_text_input = state.quotes[i].main_text.clone();
                 state.sub_text_input = state.quotes[i].sub_text.clone();
@@ -3168,6 +3183,21 @@ fn render_quote_card(
                 // If sub text is clicked, load this card into input fields
                 if out_sub.response.clicked() && !is_new_quote {
                     let idx = idx_opt.unwrap();
+                    
+                    // IMPORTANT: If user was typing new text (not editing an existing quote),
+                    // save it as a new card BEFORE switching to edit the clicked card
+                    // BUT only if it's different from the card being clicked
+                    if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
+                        // Check if the text being typed is different from the card being clicked
+                        let is_different = state.main_text_input != state.quotes[idx].main_text 
+                                        || state.sub_text_input != state.quotes[idx].sub_text;
+                        if is_different {
+                            let main = state.main_text_input.clone();
+                            let sub = state.sub_text_input.clone();
+                            state.add_quote(main, sub);
+                        }
+                    }
+                    
                     // Load this card's text into input fields
                     state.main_text_input = state.quotes[idx].main_text.clone();
                     state.sub_text_input = state.quotes[idx].sub_text.clone();
@@ -7227,16 +7257,19 @@ impl AppRunner {
 
             render_main_content(ctx, app_state, window, &mut shaper);
 
-            // Save editing if clicked outside of any text editing area
+            // Clear input fields if clicked outside of any text editing area
             if ctx.input(|i| i.pointer.any_click()) {
                 // Check if any TextEdit has focus
                 let has_text_focus = ctx.memory(|mem| mem.focused().is_some());
                 
-                // If no text field has focus and we're editing, save but do NOT clear input fields
-                if !has_text_focus && app_state.editing_quote_index.is_some() {
-                    app_state.save();
-                    // Do NOT clear main_text_input or sub_text_input
-                    // User text must persist in input fields
+                // If no text field has focus, clear input fields (text is already auto-saved)
+                if !has_text_focus {
+                    if app_state.editing_quote_index.is_some() {
+                        app_state.save();
+                    }
+                    // Clear input fields when clicking outside
+                    app_state.main_text_input.clear();
+                    app_state.sub_text_input.clear();
                     app_state.editing_quote_index = None;
                 }
             }
