@@ -1,0 +1,392 @@
+এখানে সম্পূর্ণ বিশ্লেষণ এবং প্রম্পট দেওয়া হলো। প্রথমে বাগ গুলোর আন্তঃসংযোগ বোঝার জন্য একটা ডায়াগ্রাম দেখো:---
+
+এবার সম্পূর্ণ প্রম্পট, কোড সহ:
+
+---
+
+## AI Coding Tool Prompt — সম্পূর্ণ ফিক্স (একসাথে, কিছু ভাঙবে না)
+
+---
+
+```
+CRITICAL INSTRUCTION: These 4 bugs share the same state variables
+(editing_quote_index, main_text_input, sub_text_input, quotes vec).
+Fixing them one at a time breaks the others. You MUST apply ALL
+changes in a single pass. Read every section before touching any code.
+
+DO NOT delete any existing feature. Only modify the exact lines listed.
+DO NOT add git push anywhere.
+```
+
+---
+
+### বাগ ১ + ২ + ৩ একসাথে — `save_current_input` ফাংশন পাল্টাও
+
+**ফাইল:** `src/main.rs`  
+**ফাংশন:** `impl AppState` এর ভেতরে `pub fn save_current_input`
+
+**বর্তমান কোড (ভুল):**
+```rust
+pub fn save_current_input(&mut self) {
+    let main = self.main_text_input.trim().to_string();
+    if main.is_empty() {
+        return;
+    }
+    let sub = self.sub_text_input.trim().to_string();
+
+    if let Some(edit_idx) = self.editing_quote_index.take() {
+        if edit_idx < self.quotes.len() {
+            let mut q = self.quotes.remove(edit_idx);  // BUG 3: removes from position
+            q.main_text = main;
+            q.sub_text = sub;
+            self.quotes.insert(0, q);                  // BUG 3: inserts at top
+            self.current_quote_index = 0;
+            self.save();
+        }
+    } else {
+        self.add_quote(main, sub);
+    }
+
+    self.main_text_input.clear();
+    self.sub_text_input.clear();
+}
+```
+
+**প্রতিস্থাপন করো এই কোড দিয়ে:**
+```rust
+pub fn save_current_input(&mut self) {
+    let main = self.main_text_input.trim().to_string();
+    if main.is_empty() {
+        self.main_text_input.clear();
+        self.sub_text_input.clear();
+        return;
+    }
+    let sub = self.sub_text_input.trim().to_string();
+
+    if let Some(edit_idx) = self.editing_quote_index.take() {
+        // BUG 3 FIX: Edit IN-PLACE. Do NOT remove+insert(0). Card stays at its position.
+        if edit_idx < self.quotes.len() {
+            self.quotes[edit_idx].main_text = main;
+            self.quotes[edit_idx].sub_text = sub;
+            self.save();
+        }
+    } else {
+        // BUG 2 FIX: Check duplicates across ALL cards before adding
+        let already_exists = self.quotes.iter().any(|q| {
+            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+        });
+        if !already_exists {
+            self.add_quote(main, sub);
+        }
+    }
+
+    self.main_text_input.clear();
+    self.sub_text_input.clear();
+}
+```
+
+---
+
+### বাগ ১ — কার্ড ক্লিক হ্যান্ডলার (দুটো জায়গায়)
+
+`render_quote_card` ফাংশনে **দুটো জায়গায়** এই প্যাটার্ন আছে (main text clicked, sub text clicked)।  
+দুটোতেই একই ফিক্স লাগাও:
+
+**বর্তমান কোড (ভুল — main text click handler):**
+```rust
+if out.response.clicked() && !is_new_quote {
+    let i = idx.unwrap();
+    // Load this card's text into input fields
+    state.main_text_input = state.quotes[i].main_text.clone();
+    state.sub_text_input = state.quotes[i].sub_text.clone();
+    state.editing_quote_index = Some(i);
+}
+```
+
+**প্রতিস্থাপন:**
+```rust
+if out.response.clicked() && !is_new_quote {
+    let i = idx.unwrap();
+
+    // BUG 1 FIX: If user was typing NEW text (not editing), save it first as new card
+    // then switch to editing the clicked card.
+    if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
+        let main = state.main_text_input.trim().to_string();
+        let sub  = state.sub_text_input.trim().to_string();
+        // BUG 2 FIX: Only save if it's not the same as the card being clicked
+        // AND not already present anywhere
+        let same_as_clicked = state.quotes.get(i)
+            .map(|q| q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str())
+            .unwrap_or(false);
+        let already_exists = state.quotes.iter().any(|q| {
+            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+        });
+        if !same_as_clicked && !already_exists {
+            state.add_quote(main, sub);
+        }
+    }
+
+    state.main_text_input  = state.quotes[i].main_text.clone();
+    state.sub_text_input   = state.quotes[i].sub_text.clone();
+    state.editing_quote_index = Some(i);
+}
+```
+
+**Sub text click handler** — একই ফিক্স (sub text clicked block খোঁজো, `out_sub.response.clicked()` এর ভেতরে):
+```rust
+if out_sub.response.clicked() && !is_new_quote {
+    let idx = idx_opt.unwrap();
+
+    // BUG 1 + 2 FIX (same as main text click handler above)
+    if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
+        let main = state.main_text_input.trim().to_string();
+        let sub  = state.sub_text_input.trim().to_string();
+        let same_as_clicked = state.quotes.get(idx)
+            .map(|q| q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str())
+            .unwrap_or(false);
+        let already_exists = state.quotes.iter().any(|q| {
+            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+        });
+        if !same_as_clicked && !already_exists {
+            state.add_quote(main, sub);
+        }
+    }
+
+    state.main_text_input  = state.quotes[idx].main_text.clone();
+    state.sub_text_input   = state.quotes[idx].sub_text.clone();
+    state.editing_quote_index = Some(idx);
+}
+```
+
+---
+
+### বাগ ৩ — Outside Click Clear (render_main_content ফাংশন)
+
+`render_main_content` এ background click handler খোঁজো। এটা এভাবে থাকবে:
+
+**বর্তমান কোড:**
+```rust
+if bg_resp.clicked() && state.editing_quote_index.is_some() {
+    state.save();
+    state.editing_quote_index = None;
+}
+```
+
+**প্রতিস্থাপন:**
+```rust
+// Outside click: save in-progress editing, then clear inputs
+if bg_resp.clicked() {
+    if state.editing_quote_index.is_some() {
+        // Editing existing card — save in place (BUG 3: no move to top)
+        state.save();
+        state.editing_quote_index = None;
+    } else if !state.main_text_input.trim().is_empty() {
+        // Was typing NEW text — save if not duplicate
+        let main = state.main_text_input.trim().to_string();
+        let sub  = state.sub_text_input.trim().to_string();
+        let already_exists = state.quotes.iter().any(|q| {
+            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+        });
+        if !already_exists {
+            state.add_quote(main, sub);
+        }
+    }
+    // Clear inputs in all cases (auto-save already happened per keypress)
+    state.main_text_input.clear();
+    state.sub_text_input.clear();
+}
+```
+
+---
+
+### বড় টেক্সট (২০,০০০ পেজ বই) — পারফরমেন্স ফিক্স
+
+**সমস্যা:** `layout_quote_text` ফাংশন প্রতিটা ক্যারেক্টারের জন্য loop চালায়। ১ মিলিয়ন ক্যারেক্টারে এটা প্রতি ফ্রেমে ফ্রিজ করবে।
+
+**ফাইল:** `src/main.rs`  
+**ফাংশন:** `fn layout_quote_text`
+
+**বর্তমান কোড (পুরো ফাংশন শুরু):**
+```rust
+fn layout_quote_text(
+    ui: &egui::Ui,
+    text: &str,
+    formats: &[CharFormat],
+    default_color: Color32,
+    default_size: f32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.halign = egui::Align::Min;
+    job.first_row_min_height = 0.0;
+
+    if formats.is_empty() {
+        job.append(        // <-- এখানে একটা append
+            text,
+            ...
+        );
+    } else {
+        // per-character loop -- SLOW for huge text
+        let chars: Vec<char> = text.chars().collect();  // O(n) allocation!
+        for i in 0..chars.len() {                        // O(n) loop per frame!
+```
+
+**পুরো ফাংশনটা এই দিয়ে প্রতিস্থাপন করো:**
+```rust
+fn layout_quote_text(
+    ui: &egui::Ui,
+    text: &str,
+    formats: &[CharFormat],
+    default_color: Color32,
+    default_size: f32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.halign = egui::Align::Min;
+    job.first_row_min_height = 0.0;
+
+    // PERF FIX: Fast path — no per-character formats, single append regardless of text size.
+    // This handles 20,000-page books without looping over every character per frame.
+    if formats.is_empty() {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(default_size),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        return ui.fonts(|f| f.layout_job(job));
+    }
+
+    // Slow path — only when character-level formatting exists.
+    // Uses run-length encoding: merge consecutive chars with same format into one append.
+    let chars: Vec<char> = text.chars().collect();
+    let char_count = chars.len();
+
+    if char_count == 0 {
+        return ui.fonts(|f| f.layout_job(job));
+    }
+
+    let mut run_start = 0usize;
+    let mut run_format = formats.get(0).cloned().unwrap_or_default();
+
+    for i in 1..=char_count {
+        let cur_format = if i < char_count {
+            formats.get(i).cloned().unwrap_or_default()
+        } else {
+            // Sentinel: different from anything to flush the last run
+            CharFormat { color: Some([0,0,0,0]), size: Some(-1.0) }
+        };
+
+        if cur_format != run_format {
+            // Flush the current run as a single append (one LayoutJob section per run)
+            let run_text: String = chars[run_start..i].iter().collect();
+            let color = run_format.color
+                .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+                .unwrap_or(default_color);
+            let size = run_format.size.unwrap_or(default_size);
+            job.append(
+                &run_text,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(size),
+                    color,
+                    ..Default::default()
+                },
+            );
+            run_start = i;
+            run_format = cur_format;
+        }
+    }
+
+    ui.fonts(|f| f.layout_job(job))
+}
+```
+
+**একই ফিক্স `render_formatted_text` ফাংশনেও লাগাও** — ওখানেও একই per-char loop আছে। ঠিক একই run-length encoding প্যাটার্ন ব্যবহার করো।
+
+---
+
+### `Quote` struct এ বড় টেক্সটের জন্য `TextEdit` config
+
+`render_quote_card` এ main text এর `TextEdit` এ এই পরিবর্তন করো:
+
+**বর্তমান:**
+```rust
+let out = egui::TextEdit::multiline(&mut edit_text)
+    .id(edit_id)
+    .desired_rows(3)
+    .desired_width(card_width - 16.0)
+    ...
+    .show(ui);
+```
+
+**প্রতিস্থাপন:**
+```rust
+// PERF FIX: For large text, limit visible rows via ScrollArea.
+// egui's TextEdit handles the full buffer internally — only visible rows render.
+let text_len = edit_text.len();
+let is_large_text = text_len > 50_000; // ~50KB threshold
+
+let out = if is_large_text {
+    // Large text: fixed viewport, scrollable, no desired_rows expansion
+    egui::ScrollArea::vertical()
+        .id_salt(id.with("main_scroll"))
+        .max_height(300.0)  // Show ~15 lines max, user scrolls for rest
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::TextEdit::multiline(&mut edit_text)
+                .id(edit_id)
+                .desired_rows(12)
+                .desired_width(card_width - 16.0)
+                .font(FontId::proportional(main_size))
+                .text_color(u32_to_color32(main_color))
+                .frame(false)
+                .layouter(&mut |ui, text, wrap_width| {
+                    layout_quote_text(ui, text, &main_formats,
+                        u32_to_color32(main_color), main_size, wrap_width)
+                })
+                .show(ui)
+        }).inner
+} else {
+    // Normal text: existing behavior
+    egui::TextEdit::multiline(&mut edit_text)
+        .id(edit_id)
+        .desired_rows(3)
+        .desired_width(card_width - 16.0)
+        .font(FontId::proportional(main_size))
+        .text_color(u32_to_color32(main_color))
+        .frame(false)
+        .layouter(&mut |ui, text, wrap_width| {
+            layout_quote_text(ui, text, &main_formats,
+                u32_to_color32(main_color), main_size, wrap_width)
+        })
+        .show(ui)
+};
+```
+
+---
+
+### চেকলিস্ট — AI কে দাও যাচাই করতে
+
+```
+After applying all changes, verify:
+[ ] save_current_input: edit_idx case uses quotes[edit_idx].main_text = main (NO remove+insert(0))
+[ ] save_current_input: new quote case has already_exists check across all quotes
+[ ] Card click handlers (both main + sub text): save draft as new card BEFORE loading clicked card
+[ ] Card click handlers: duplicate check before add_quote (same_as_clicked AND already_exists)
+[ ] Outside click: clears inputs in BOTH editing and draft modes
+[ ] layout_quote_text: fast path returns immediately when formats.is_empty()
+[ ] layout_quote_text: slow path uses run-length encoding, NOT per-char loop
+[ ] Large text (>50KB): uses ScrollArea with max_height instead of unbounded desired_rows
+[ ] cargo check passes with 0 errors
+[ ] DO NOT git push
+```
+
+---
+
+**মূল কথা এক লাইনে:** চারটা বাগের মূল কারণ হলো `save_current_input` এ `remove+insert(0)` এবং কার্ড ক্লিক হ্যান্ডলারে duplicate check না থাকা। পারফরমেন্স বাগের কারণ হলো `layout_quote_text` এ প্রতি ফ্রেমে O(n) per-character loop। এই তিনটা জায়গা ঠিক করলে সব সমস্যা একসাথে সমাধান হবে।

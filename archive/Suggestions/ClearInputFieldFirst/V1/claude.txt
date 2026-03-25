@@ -1,0 +1,196 @@
+মূল সমস্যাটা আমি বুঝেছি। এটা একটা egui event ordering bug — `bg_resp.clicked()` (পুরো scroll area জুড়ে) এবং card-এর `TextEdit.clicked()` একই ফ্রেমে fire করে, কিন্তু bg_resp আগে execute হয়ে inputs clear করে দেয়, তারপর card handler inputs load করার চেষ্টা করে। ফলে user দেখে blank fields, দ্বিতীয় click লাগে।---
+
+## সম্পূর্ণ প্রম্পট — Two-Click Bug Fix
+
+```
+PROBLEM ANALYSIS (read before touching any code):
+
+The bug is an egui event ordering issue.
+In one render frame when the user clicks a card:
+
+  1. bg_resp.clicked() fires FIRST → clears main_text_input, sub_text_input, editing_quote_index = None
+  2. card TextEdit.clicked() fires SECOND → tries to load card text, but inputs were already cleared
+
+The user sees blank input fields. They need a second click to actually load the card.
+
+The fix is a per-frame boolean flag: `card_was_clicked`.
+Set it true in every card click handler BEFORE the background handler checks it.
+The background handler only clears when `!card_was_clicked`.
+
+DO NOT delete any existing feature. DO NOT git push. Apply all changes in one pass.
+```
+
+---
+
+### ধাপ ১ — `AppState` struct-এ ফ্ল্যাগ যোগ করো
+
+`src/main.rs` খোলো। `pub struct AppState` এর ভেতরে যেখানে `pub bg_drag_requested: bool` আছে, তার ঠিক নিচে এটা যোগ করো:
+
+```rust
+pub bg_drag_requested: bool,
+// ADD THIS LINE:
+pub card_was_clicked: bool,  // per-frame flag: prevents bg_resp from clearing inputs on card click
+pub always_on_top: bool,
+```
+
+---
+
+### ধাপ ২ — `AppState::default()` এর দুটো initialization block-এ ফ্ল্যাগ initialize করো
+
+`impl Default for AppState` এর ভেতরে `config` loaded branch এবং default branch **দুটোতেই** যোগ করো:
+
+```rust
+// In BOTH the `if let Some(config) = AppConfig::load()` branch
+// AND the `else` branch, add this line next to bg_drag_requested:
+bg_drag_requested: false,
+card_was_clicked: false,   // ADD THIS
+always_on_top: ...
+```
+
+---
+
+### ধাপ ৩ — `render_main_content` এর শুরুতে ফ্ল্যাগ reset করো
+
+`pub fn render_main_content(...)` ফাংশনের একদম শুরুতে (footer panel render করার আগে) এই line যোগ করো:
+
+```rust
+pub fn render_main_content(
+    ctx: &Context,
+    state: &mut AppState,
+    _window: &Window,
+    shaper: &mut Option<(...)>,
+) {
+    // ADD THIS — reset per-frame flag at the top of every render
+    state.card_was_clicked = false;
+
+    // ── FOOTER RENDERER ─── (existing code continues below)
+```
+
+---
+
+### ধাপ ৪ — প্রতিটা card click handler-এ ফ্ল্যাগ set করো
+
+`render_quote_card` ফাংশনে main text click handler খোঁজো। বর্তমান কোড:
+
+```rust
+if out.response.clicked() && !is_new_quote {
+    let i = idx.unwrap();
+    // ... existing save-draft logic ...
+    state.main_text_input  = state.quotes[i].main_text.clone();
+    state.sub_text_input   = state.quotes[i].sub_text.clone();
+    state.editing_quote_index = Some(i);
+}
+```
+
+**প্রতিস্থাপন করো:**
+
+```rust
+if out.response.clicked() && !is_new_quote {
+    let i = idx.unwrap();
+
+    // FLAG: tell bg_resp not to clear inputs this frame
+    state.card_was_clicked = true;
+
+    // Save any in-progress NEW draft before switching to this card
+    if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
+        let main = state.main_text_input.trim().to_string();
+        let sub  = state.sub_text_input.trim().to_string();
+        let same_as_clicked = state.quotes.get(i)
+            .map(|q| q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str())
+            .unwrap_or(false);
+        let already_exists = state.quotes.iter().any(|q| {
+            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+        });
+        if !same_as_clicked && !already_exists {
+            state.add_quote(main, sub);
+        }
+    }
+
+    state.main_text_input     = state.quotes[i].main_text.clone();
+    state.sub_text_input      = state.quotes[i].sub_text.clone();
+    state.editing_quote_index = Some(i);
+}
+```
+
+Sub text click handler এ (`out_sub.response.clicked()`) **একই ফিক্স** — প্রথম line হিসেবে `state.card_was_clicked = true;` যোগ করো।
+
+---
+
+### ধাপ ৫ — Background click handler ঠিক করো
+
+`render_main_content` এর ভেতরে scroll area-র background click handler খোঁজো। বর্তমান কোড যেটা inputs clear করে:
+
+```rust
+if bg_resp.clicked() {
+    if state.editing_quote_index.is_some() {
+        state.save();
+        state.editing_quote_index = None;
+    } else if !state.main_text_input.trim().is_empty() {
+        // ... save draft logic ...
+    }
+    state.main_text_input.clear();
+    state.sub_text_input.clear();
+}
+```
+
+**প্রতিস্থাপন করো:**
+
+```rust
+// Only clear if the click was on EMPTY SPACE — not on a card.
+// card_was_clicked flag is set by card handlers earlier this same frame.
+if bg_resp.clicked() && !state.card_was_clicked {
+    if state.editing_quote_index.is_some() {
+        // Editing existing card — save in-place, don't move to top
+        state.save();
+        state.editing_quote_index = None;
+    } else if !state.main_text_input.trim().is_empty() {
+        // Was typing a new draft — save if not duplicate
+        let main = state.main_text_input.trim().to_string();
+        let sub  = state.sub_text_input.trim().to_string();
+        let already_exists = state.quotes.iter().any(|q| {
+            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+        });
+        if !already_exists {
+            state.add_quote(main, sub);
+        }
+    }
+    // Clear inputs only on genuine empty-space clicks
+    state.main_text_input.clear();
+    state.sub_text_input.clear();
+}
+```
+
+---
+
+### ধাপ ৬ — `render_control_panel_contents` এর TEXT LIST card click handler
+
+`render_control_panel_contents` এর ভেতরে quote list-এ যেখানে `to_select = Some(idx)` সেট হয় (single click on list item), সেখানেও ফ্ল্যাগ যোগ করো:
+
+```rust
+if clicked { 
+    to_select = Some(idx);
+    // ADD THIS — prevents bg_resp from clearing inputs when selecting from list
+    state.card_was_clicked = true;
+}
+```
+
+---
+
+### চেকলিস্ট — compile করার আগে যাচাই করো
+
+```
+[ ] AppState struct: card_was_clicked: bool field added
+[ ] Default impl (config branch): card_was_clicked: false
+[ ] Default impl (no-config branch): card_was_clicked: false
+[ ] render_main_content start: state.card_was_clicked = false (resets every frame)
+[ ] render_quote_card main text click: state.card_was_clicked = true as FIRST line
+[ ] render_quote_card sub text click: state.card_was_clicked = true as FIRST line
+[ ] bg_resp.clicked() handler: now checks && !state.card_was_clicked
+[ ] List panel clicked handler: state.card_was_clicked = true added
+[ ] cargo check: 0 errors
+[ ] DO NOT git push
+```
+
+---
+
+**কেন এই fix কাজ করে:** egui এর একই render frame-এ card handler আগে execute হয়ে `card_was_clicked = true` করে দেয়। তারপর bg_resp handler যখন চেক করে, সে `!false` না পেয়ে `!true` পায় — তাই clear হয় না। পরের frame-এ flag আবার `false` হয়ে যায়। এটাই egui-তে "who handled this click" জানার সবচেয়ে নির্ভরযোগ্য পদ্ধতি।

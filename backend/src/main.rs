@@ -26,15 +26,30 @@ async fn main() -> Result<()> {
     let config = config::Config::from_env()?;
     tracing::info!("✅ Configuration loaded");
 
-    // Connect to PostgreSQL (cloud)
+    // Connect to database (SQLite local or PostgreSQL cloud)
     let db_pool = db::create_pool(&config).await?;
-    tracing::info!("✅ Connected to PostgreSQL (Aiven)");
+    match &db_pool {
+        db::DbPool::Sqlite(_) => tracing::info!("✅ Connected to SQLite (Local)"),
+        db::DbPool::Postgres(_) => tracing::info!("✅ Connected to PostgreSQL (Cloud)"),
+    }
 
-    // Run database migrations
-    sqlx::migrate!("./migrations")
-        .run(&db_pool)
-        .await?;
-    tracing::info!("✅ Database migrations completed");
+    // Run database migrations based on database type
+    match &db_pool {
+        db::DbPool::Sqlite(pool) => {
+            // SQLite migrations
+            sqlx::query(include_str!("../migrations_sqlite/001_create_quotes_table.sql"))
+                .execute(pool)
+                .await?;
+            tracing::info!("✅ SQLite migrations completed");
+        }
+        db::DbPool::Postgres(pool) => {
+            // PostgreSQL migrations
+            sqlx::migrate!("./migrations")
+                .run(pool)
+                .await?;
+            tracing::info!("✅ PostgreSQL migrations completed");
+        }
+    }
 
     // Create application state (already returns Arc<AppState>)
     let app_state = routes::AppState::new(db_pool);

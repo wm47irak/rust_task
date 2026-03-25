@@ -31,6 +31,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+// Module declarations
+mod text_capacity;
+
 // Windows-specific imports for window management
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
@@ -926,6 +929,8 @@ impl AppConfig {
 pub struct AppState {
     /// Flag set when a background area (like side panel) wants to initiate a window drag.
     pub bg_drag_requested: bool,
+    /// Per-frame flag: prevents bg_resp from clearing inputs on card click
+    pub card_was_clicked: bool,
     /// When true, window stays on top of everything (taskbar, other apps).
     pub always_on_top: bool,
     /// When true, clicking and holding ANYWHERE (even on buttons/text) moves the window.
@@ -1047,6 +1052,7 @@ impl Default for AppState {
         if let Some(config) = AppConfig::load() {
             Self {
                 bg_drag_requested: false,
+                card_was_clicked: false,
                 title_bar_state: TitleBarState::default(),
                 quotes: config.quotes,
                 current_quote_index: 0,
@@ -1106,6 +1112,7 @@ impl Default for AppState {
             // Default initialization if no config found
             Self {
                 bg_drag_requested: false,
+                card_was_clicked: false,
                 always_on_top: false,
                 drag_anywhere_enabled: true,
                 title_bar_state: TitleBarState::default(),
@@ -1688,22 +1695,31 @@ impl AppState {
     pub fn save_current_input(&mut self) {
         let main = self.main_text_input.trim().to_string();
         if main.is_empty() {
+            self.main_text_input.clear();
+            self.sub_text_input.clear();
             return;
         }
         let sub = self.sub_text_input.trim().to_string();
+        
+        // Hard cap to prevent freeze on catastrophic paste
+        let main = main.chars().take(1_000_000).collect::<String>(); // 1M char hard cap
+        let sub  = sub.chars().take(200_000).collect::<String>();
 
         if let Some(edit_idx) = self.editing_quote_index.take() {
+            // BUG 3 FIX: Edit IN-PLACE. Do NOT remove+insert(0). Card stays at its position.
             if edit_idx < self.quotes.len() {
-                let mut q = self.quotes.remove(edit_idx);
-                q.main_text = main;
-                q.sub_text = sub;
-                // Move edited quote to the top
-                self.quotes.insert(0, q);
-                self.current_quote_index = 0;
+                self.quotes[edit_idx].main_text = main;
+                self.quotes[edit_idx].sub_text = sub;
                 self.save();
             }
         } else {
-            self.add_quote(main, sub);
+            // BUG 2 FIX: Check duplicates across ALL cards before adding
+            let already_exists = self.quotes.iter().any(|q| {
+                q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+            });
+            if !already_exists {
+                self.add_quote(main, sub);
+            }
         }
 
         self.main_text_input.clear();
@@ -2764,84 +2780,103 @@ fn layout_quote_text(
     default_size: f32,
     wrap_width: f32,
 ) -> Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap_width;
-    job.halign = egui::Align::Min;
-    // FIX Issue 1: Use default line height behavior for natural baseline alignment
-    
-    // CRITICAL FIX: Tight line spacing like Notepad
-    // Note: max_rows = 0 means NO rows, so we don't set it (default is unlimited)
-    job.first_row_min_height = 0.0;
-    
-    // TEMPORARY: Remove line_height to test if it's causing galley to have 0 rows
-    
+    // Fast path — single run, no per-char formats.
+    // egui's font cache already memoizes identical LayoutJobs,
+    // so this is effectively free on repeated calls with same text.
     if formats.is_empty() {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.halign = egui::Align::Min;
+        job.first_row_min_height = 0.0;
         job.append(
             text,
             0.0,
             egui::TextFormat {
                 font_id: FontId::proportional(default_size),
                 color: default_color,
-                // FIX Issue 1: Removed line_height to allow natural baseline alignment
                 ..Default::default()
             },
         );
-    } else {
-        let mut current_text = String::new();
-        let mut current_format = CharFormat::default();
-        
-        let chars: Vec<char> = text.chars().collect();
-        for i in 0..chars.len() {
-            let ch = chars[i];
-            let format = formats.get(i).cloned().unwrap_or_default();
-            
-            if i > 0 && format != current_format {
-                let color = if let Some(c) = current_format.color {
-                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-                } else {
-                    default_color
-                };
-                let size = current_format.size.unwrap_or(default_size);
-                
-                job.append(
-                    &current_text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: FontId::proportional(size),
-                        color,
-                        // FIX Issue 1: Removed line_height for natural baseline alignment
-                        ..Default::default()
-                    },
-                );
-                current_text.clear();
-            }
-            
-            current_text.push(ch);
-            current_format = format;
-        }
-        
-        if !current_text.is_empty() {
-            let color = if let Some(c) = current_format.color {
-                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-            } else {
-                default_color
-            };
-            let size = current_format.size.unwrap_or(default_size);
-            
+        return ui.fonts(|f| f.layout_job(job));
+    }
+
+    // Slow path — only when character-level formatting exists.
+    // Hard cap: fall back to fast path above 20k chars for per-char formatting
+    if text.chars().count() > 20_000 {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.halign = egui::Align::Min;
+        job.first_row_min_height = 0.0;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(default_size),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        return ui.fonts(|f| f.layout_job(job));
+    }
+    let chars: Vec<char> = text.chars().collect();
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.halign = egui::Align::Min;
+    job.first_row_min_height = 0.0;
+
+    let char_count = chars.len();
+    if char_count == 0 {
+        return ui.fonts(|f| f.layout_job(job));
+    }
+
+    let mut run_start = 0usize;
+    let mut run_format = formats.get(0).cloned().unwrap_or_default();
+
+    for i in 1..=char_count {
+        let cur_format = if i < char_count {
+            formats.get(i).cloned().unwrap_or_default()
+        } else {
+            CharFormat { color: Some([0,0,0,0]), size: Some(-1.0) }
+        };
+
+        if cur_format != run_format {
+            let run_text: String = chars[run_start..i].iter().collect();
+            let color = run_format.color
+                .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+                .unwrap_or(default_color);
+            let size = run_format.size.unwrap_or(default_size);
             job.append(
-                &current_text,
+                &run_text,
                 0.0,
                 egui::TextFormat {
                     font_id: FontId::proportional(size),
                     color,
-                    // FIX Issue 1: Removed line_height for natural baseline alignment
                     ..Default::default()
                 },
             );
+            run_start = i;
+            run_format = cur_format;
         }
     }
-    
+
     ui.fonts(|f| f.layout_job(job))
+}
+
+/// For display in cards, truncate very large text to prevent egui layout freeze.
+/// Stores full text in state, only shows a viewport for rendering.
+/// Returns (display_text, is_truncated)
+fn get_display_text(text: &str, max_display_chars: usize) -> (&str, bool) {
+    let char_count = text.chars().count();
+    if char_count <= max_display_chars {
+        return (text, false);
+    }
+    // Find byte boundary for max_display_chars
+    let byte_end = text.char_indices()
+        .nth(max_display_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    (&text[..byte_end], true)
 }
 
 /// Apply color to selected characters
@@ -2966,17 +3001,15 @@ fn render_quote_card(
     // Always use CENTER alignment to prevent jumping when switching modes
     let alignment = egui::Align::Center;
     
+    const CARD_FIXED_HEIGHT: f32 = 200.0;
+
     let card_resp = ui.allocate_ui_with_layout(
-        Vec2::new(card_width, 0.0),
+        Vec2::new(card_width, CARD_FIXED_HEIGHT),
         egui::Layout::top_down(alignment),
         |ui| {
             ui.set_width(card_width);
-            
-            
-            ui.set_min_height(120.0);
-
-                // Dynamic height mode when editing - expands with content
-                ui.add_space(10.0);
+            ui.set_height(CARD_FIXED_HEIGHT);
+            ui.add_space(6.0);
 
             // ── Main text ──
             let main_color = text_style.main_text_color;
@@ -2995,25 +3028,41 @@ fn render_quote_card(
             // ALWAYS render as TextEdit to prevent height changes and preserve formatting while editing
             let edit_id = id.with("edit_main");
             
-            // Editable mode with TextEdit and custom layouter
-            let mut edit_text = if is_new_quote {
+            // For display/editing: if text is huge, only show first 100k chars.
+            // Full text is preserved in state; user sees a note about truncation.
+            const DISPLAY_CHAR_LIMIT: usize = 100_000;
+            
+            let full_text = if is_new_quote {
                 state.main_text_input.clone()
             } else {
                 state.quotes[idx.unwrap()].main_text.clone()
             };
+            let is_truncated_for_display = full_text.chars().count() > DISPLAY_CHAR_LIMIT;
+            let mut edit_text = if is_truncated_for_display {
+                // Show only first DISPLAY_CHAR_LIMIT chars; edits are disabled for huge text
+                full_text.chars().take(DISPLAY_CHAR_LIMIT).collect::<String>()
+            } else {
+                full_text
+            };
 
-            // Simple TextEdit without ScrollArea wrapper (like old version)
-            let out = egui::TextEdit::multiline(&mut edit_text)
-                .id(edit_id)
-                .desired_rows(3)
-                .desired_width(card_width - 16.0)
-                .font(FontId::proportional(main_size))
-                .text_color(u32_to_color32(main_color))
-                .frame(false)
-                .layouter(&mut |ui, text, wrap_width| {
-                    layout_quote_text(ui, text, &main_formats, u32_to_color32(main_color), main_size, wrap_width)
-                })
-                .show(ui);
+            // Wrap in ScrollArea so card height stays fixed regardless of text length
+            let out = egui::ScrollArea::vertical()
+                .id_salt(id.with("scroll_main"))
+                .max_height(CARD_FIXED_HEIGHT - 40.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::TextEdit::multiline(&mut edit_text)
+                        .id(edit_id)
+                        .desired_rows(3)
+                        .desired_width(card_width - 16.0)
+                        .font(FontId::proportional(main_size))
+                        .text_color(u32_to_color32(main_color))
+                        .frame(false)
+                        .layouter(&mut |ui, text, wrap_width| {
+                            layout_quote_text(ui, text, &main_formats, u32_to_color32(main_color), main_size, wrap_width)
+                        })
+                        .show(ui)
+                }).inner;
                 
             // The actual drawn area occupied by text
             let text_rect = out.galley.rect.translate(out.galley_pos.to_vec2());
@@ -3025,15 +3074,25 @@ fn render_quote_card(
                 false
             };
             
-            // Apply text changes back to the source if there were any
-            if out.response.changed() {
+            // Only apply changes if not in truncated display mode
+            if out.response.changed() && !is_truncated_for_display {
                 if is_new_quote {
-                    state.main_text_input = edit_text;
+                    // Cap at 1M chars to prevent freeze on catastrophic paste
+                    if edit_text.len() > 4_000_000 {  // 4MB byte guard (fast check)
+                        state.main_text_input = edit_text.chars().take(1_000_000).collect();
+                    } else {
+                        state.main_text_input = edit_text;
+                    }
                 } else {
                     let i = idx.unwrap();
-                    state.quotes[i].main_text = edit_text.clone();
+                    let capped = if edit_text.len() > 4_000_000 {
+                        edit_text.chars().take(1_000_000).collect()
+                    } else {
+                        edit_text.clone()
+                    };
+                    state.quotes[i].main_text = capped.clone();
                     // Sync to input fields for bidirectional editing
-                    state.main_text_input = edit_text;
+                    state.main_text_input = capped;
                     state.editing_quote_index = Some(i);
                     state.save(); // Auto-save on every keypress as requested
                 }
@@ -3050,24 +3109,30 @@ fn render_quote_card(
             // If text is clicked, load this card into input fields
             if out.response.clicked() && !is_new_quote {
                 let i = idx.unwrap();
-                
-                // IMPORTANT: If user was typing new text (not editing an existing quote),
-                // save it as a new card BEFORE switching to edit the clicked card
-                // BUT only if it's different from the card being clicked
+
+                // FLAG: tell bg_resp not to clear inputs this frame
+                state.card_was_clicked = true;
+
+                // BUG 1 FIX: If user was typing NEW text (not editing), save it first as new card
+                // then switch to editing the clicked card.
                 if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
-                    // Check if the text being typed is different from the card being clicked
-                    let is_different = state.main_text_input != state.quotes[i].main_text 
-                                    || state.sub_text_input != state.quotes[i].sub_text;
-                    if is_different {
-                        let main = state.main_text_input.clone();
-                        let sub = state.sub_text_input.clone();
+                    let main = state.main_text_input.trim().to_string();
+                    let sub  = state.sub_text_input.trim().to_string();
+                    // BUG 2 FIX: Only save if it's not the same as the card being clicked
+                    // AND not already present anywhere
+                    let same_as_clicked = state.quotes.get(i)
+                        .map(|q| q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str())
+                        .unwrap_or(false);
+                    let already_exists = state.quotes.iter().any(|q| {
+                        q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+                    });
+                    if !same_as_clicked && !already_exists {
                         state.add_quote(main, sub);
                     }
                 }
-                
-                // Load this card's text into input fields
-                state.main_text_input = state.quotes[i].main_text.clone();
-                state.sub_text_input = state.quotes[i].sub_text.clone();
+
+                state.main_text_input  = state.quotes[i].main_text.clone();
+                state.sub_text_input   = state.quotes[i].sub_text.clone();
                 state.editing_quote_index = Some(i);
             }
 
@@ -3099,6 +3164,24 @@ fn render_quote_card(
                 }
             } else {
                 // NORMAL NOTEPAD MODE: Click to edit, always interactive
+            }
+
+            // Show truncation notice for huge text
+            if is_truncated_for_display {
+                let char_count = if is_new_quote {
+                    state.main_text_input.chars().count()
+                } else {
+                    state.quotes[idx.unwrap()].main_text.chars().count()
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "⚠ Showing first {} of {} chars. Text is preserved.",
+                        DISPLAY_CHAR_LIMIT,
+                        char_count
+                    ))
+                    .size(10.0)
+                    .color(NEON_SOLAR.gamma_multiply(0.8)),
+                );
             }
 
             // ── Thin separator ──
@@ -3135,7 +3218,7 @@ fn render_quote_card(
 
                 let out_sub = egui::ScrollArea::vertical()
                     .id_salt(id.with("scroll_sub"))
-                    .max_height(sub_size * 2.5)
+                    .max_height((sub_size * 2.5).min(80.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         egui::TextEdit::multiline(&mut edit_sub_text)
@@ -3162,12 +3245,22 @@ fn render_quote_card(
                 // Apply text changes back
                 if out_sub.response.changed() {
                     if is_new_quote {
-                        state.sub_text_input = edit_sub_text;
+                        // Cap at 200k chars for sub text
+                        if edit_sub_text.len() > 800_000 {  // 800KB byte guard
+                            state.sub_text_input = edit_sub_text.chars().take(200_000).collect();
+                        } else {
+                            state.sub_text_input = edit_sub_text;
+                        }
                     } else {
                         let idx = idx_opt.unwrap();
-                        state.quotes[idx].sub_text = edit_sub_text.clone();
+                        let capped = if edit_sub_text.len() > 800_000 {
+                            edit_sub_text.chars().take(200_000).collect()
+                        } else {
+                            edit_sub_text.clone()
+                        };
+                        state.quotes[idx].sub_text = capped.clone();
                         // Sync to input fields for bidirectional editing
-                        state.sub_text_input = edit_sub_text;
+                        state.sub_text_input = capped;
                         state.editing_quote_index = Some(idx);
                         state.save(); // Auto-save on every keypress as requested
                     }
@@ -3183,24 +3276,27 @@ fn render_quote_card(
                 // If sub text is clicked, load this card into input fields
                 if out_sub.response.clicked() && !is_new_quote {
                     let idx = idx_opt.unwrap();
-                    
-                    // IMPORTANT: If user was typing new text (not editing an existing quote),
-                    // save it as a new card BEFORE switching to edit the clicked card
-                    // BUT only if it's different from the card being clicked
+
+                    // FLAG: tell bg_resp not to clear inputs this frame
+                    state.card_was_clicked = true;
+
+                    // BUG 1 + 2 FIX (same as main text click handler above)
                     if state.editing_quote_index.is_none() && !state.main_text_input.trim().is_empty() {
-                        // Check if the text being typed is different from the card being clicked
-                        let is_different = state.main_text_input != state.quotes[idx].main_text 
-                                        || state.sub_text_input != state.quotes[idx].sub_text;
-                        if is_different {
-                            let main = state.main_text_input.clone();
-                            let sub = state.sub_text_input.clone();
+                        let main = state.main_text_input.trim().to_string();
+                        let sub  = state.sub_text_input.trim().to_string();
+                        let same_as_clicked = state.quotes.get(idx)
+                            .map(|q| q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str())
+                            .unwrap_or(false);
+                        let already_exists = state.quotes.iter().any(|q| {
+                            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+                        });
+                        if !same_as_clicked && !already_exists {
                             state.add_quote(main, sub);
                         }
                     }
-                    
-                    // Load this card's text into input fields
-                    state.main_text_input = state.quotes[idx].main_text.clone();
-                    state.sub_text_input = state.quotes[idx].sub_text.clone();
+
+                    state.main_text_input  = state.quotes[idx].main_text.clone();
+                    state.sub_text_input   = state.quotes[idx].sub_text.clone();
                     state.editing_quote_index = Some(idx);
                 }
 
@@ -3710,6 +3806,9 @@ pub fn render_main_content(
         &mut HashMap<u64, egui::TextureHandle>,
     )>,
 ) {
+    // Reset per-frame flag at the top of every render
+    state.card_was_clicked = false;
+
     // ── FOOTER RENDERER ─────────────────────────────────────
     if state.title_bar_state.header_visible {
         egui::TopBottomPanel::bottom("footer_panel")
@@ -3927,13 +4026,17 @@ pub fn render_main_content(
                         let _ = _window.drag_window();
                     }
                     
-                    // Click on empty area saves current editing but does NOT clear input fields
-                    if bg_resp.clicked() && state.editing_quote_index.is_some() {
-                        // Save current editing
-                        state.save();
-                        // Do NOT clear main_text_input or sub_text_input
-                        // User text must persist in input fields
-                        state.editing_quote_index = None;
+                    // Click on empty canvas area: save editing + clear panel inputs
+                    if bg_resp.clicked() {
+                        if state.editing_quote_index.is_some() {
+                            state.save();
+                            state.editing_quote_index = None;
+                        }
+                        // Always clear side panel inputs on empty-space click
+                        if !state.card_was_clicked {
+                            state.main_text_input.clear();
+                            state.sub_text_input.clear();
+                        }
                     }
                     
                     if state.single_quote_mode {
@@ -4237,14 +4340,20 @@ pub fn render_control_panel_contents(
                     .stroke(Stroke::new(1.0, NEON_CYAN.gamma_multiply(0.2)))
                     .rounding(Rounding::same(4.0))
                     .show(ui, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut state.main_text_input)
-                                .hint_text("Main text... (Enter for new line)")
-                                .desired_rows(3)
-                                .desired_width(text_width)
-                                .lock_focus(true)
-                                .frame(false),
-                        );
+                        let resp = egui::ScrollArea::vertical()
+                            .max_height(200.0)
+                            .id_salt("panel_main_input_scroll")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut state.main_text_input)
+                                        .hint_text("Main text... (Enter for new line)")
+                                        .desired_rows(3)
+                                        .desired_width(text_width)
+                                        .lock_focus(true)
+                                        .frame(false),
+                                )
+                            }).inner;
                         text_response = Some(resp);
                     });
                 
@@ -4977,7 +5086,11 @@ pub fn render_control_panel_contents(
                                                 }
                                             }
 
-                                            if clicked { to_select = Some(idx); }
+                                            if clicked { 
+                                                to_select = Some(idx);
+                                                // Prevents bg_resp from clearing inputs when selecting from list
+                                                state.card_was_clicked = true;
+                                            }
                                         });
                                     });
                     
@@ -6388,9 +6501,20 @@ impl ApplicationHandler for AppRunner {
                     self.render(&window);
                 }
                 WindowEvent::CursorMoved { .. } => {
-                    // INSTANT HOVER FIX B: Request redraw and set Poll on cursor move
-                    window.request_redraw();
-                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                    // Only repaint on cursor move if egui is actively tracking hover state
+                    // This prevents full CPU re-renders for every pixel of mouse movement
+                    if let Some(ctx) = self.egui_ctx.as_ref() {
+                        if ctx.is_pointer_over_area() {
+                            window.request_redraw();
+                        }
+                    }
+                    // Keep Poll only when animating; otherwise let WaitUntil handle idle
+                    let animating = self.app_state.as_ref()
+                        .map(|s| s.active_animation != AppAnimation::None)
+                        .unwrap_or(false);
+                    if animating {
+                        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                    }
                 }
                 _ => {}
             }
@@ -7257,20 +7381,37 @@ impl AppRunner {
 
             render_main_content(ctx, app_state, window, &mut shaper);
 
-            // Clear input fields if clicked outside of any text editing area
+            // Outside click: save in-progress editing, then clear inputs
+            // Only clear if the click was on EMPTY SPACE — not on a card.
+            // card_was_clicked flag is set by card handlers earlier this same frame.
             if ctx.input(|i| i.pointer.any_click()) {
                 // Check if any TextEdit has focus
                 let has_text_focus = ctx.memory(|mem| mem.focused().is_some());
                 
-                // If no text field has focus, clear input fields (text is already auto-saved)
-                if !has_text_focus {
+                // Check if any card or UI element was clicked
+                let clicked_on_ui = ctx.memory(|mem| mem.any_popup_open()) 
+                                 || ctx.is_pointer_over_area();
+                
+                // Only clear if: no text focus AND not clicking on any UI element AND not a card click
+                if !has_text_focus && !clicked_on_ui && !app_state.card_was_clicked {
                     if app_state.editing_quote_index.is_some() {
+                        // Editing existing card — save in place (BUG 3: no move to top)
                         app_state.save();
+                        app_state.editing_quote_index = None;
+                    } else if !app_state.main_text_input.trim().is_empty() {
+                        // Was typing NEW text — save if not duplicate
+                        let main = app_state.main_text_input.trim().to_string();
+                        let sub  = app_state.sub_text_input.trim().to_string();
+                        let already_exists = app_state.quotes.iter().any(|q| {
+                            q.main_text.trim() == main.as_str() && q.sub_text.trim() == sub.as_str()
+                        });
+                        if !already_exists {
+                            app_state.add_quote(main, sub);
+                        }
                     }
-                    // Clear input fields when clicking outside
+                    // Clear inputs only on genuine empty-space clicks
                     app_state.main_text_input.clear();
                     app_state.sub_text_input.clear();
-                    app_state.editing_quote_index = None;
                 }
             }
 

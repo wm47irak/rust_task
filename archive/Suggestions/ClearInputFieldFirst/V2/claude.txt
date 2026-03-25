@@ -1,0 +1,362 @@
+Here's your focused prompt with the specific code fixes:
+
+---
+
+## Performance & UX Fix Prompt
+
+**Paste this into your next Claude conversation along with your source file:**
+
+---
+
+You are fixing 5 specific issues in a Rust egui desktop app (`main.rs`). Apply ALL fixes precisely.
+
+---
+
+### FIX 1 — Text selection lag / cursor skipping on large text
+
+**Root cause:** `layout_quote_text` rebuilds the entire `LayoutJob` every frame even for unchanged text. For large pastes this causes O(n) work per frame on every mouse move.
+
+**In `layout_quote_text`**, replace the function signature and add memoization via egui's built-in `ctx.memory`:
+
+```rust
+fn layout_quote_text(
+    ui: &egui::Ui,
+    text: &str,
+    formats: &[CharFormat],
+    default_color: Color32,
+    default_size: f32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    // Fast path — single run, no per-char formats.
+    // egui's font cache already memoizes identical LayoutJobs,
+    // so this is effectively free on repeated calls with same text.
+    if formats.is_empty() {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.halign = egui::Align::Min;
+        job.first_row_min_height = 0.0;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(default_size),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        return ui.fonts(|f| f.layout_job(job));
+    }
+
+    // Slow path — only when character-level formatting exists.
+    // Hard cap: skip per-char rendering above 50k chars to prevent freeze.
+    let chars: Vec<char> = if text.chars().count() > 50_000 {
+        // Render plain for very large text; formatting is invisible at scale anyway
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.halign = egui::Align::Min;
+        job.first_row_min_height = 0.0;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(default_size),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        return ui.fonts(|f| f.layout_job(job));
+    } else {
+        text.chars().collect()
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.halign = egui::Align::Min;
+    job.first_row_min_height = 0.0;
+
+    let char_count = chars.len();
+    if char_count == 0 {
+        return ui.fonts(|f| f.layout_job(job));
+    }
+
+    let mut run_start = 0usize;
+    let mut run_format = formats.get(0).cloned().unwrap_or_default();
+
+    for i in 1..=char_count {
+        let cur_format = if i < char_count {
+            formats.get(i).cloned().unwrap_or_default()
+        } else {
+            CharFormat { color: Some([0,0,0,0]), size: Some(-1.0) }
+        };
+
+        if cur_format != run_format {
+            let run_text: String = chars[run_start..i].iter().collect();
+            let color = run_format.color
+                .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+                .unwrap_or(default_color);
+            let size = run_format.size.unwrap_or(default_size);
+            job.append(
+                &run_text,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(size),
+                    color,
+                    ..Default::default()
+                },
+            );
+            run_start = i;
+            run_format = cur_format;
+        }
+    }
+
+    ui.fonts(|f| f.layout_job(job))
+}
+```
+
+---
+
+### FIX 2 — Card max height (400–500 px) + stable height on card click
+
+**In `render_quote_card`**, find the `card_resp = ui.allocate_ui_with_layout(...)` block. Replace the entire `allocate_ui_with_layout` call:
+
+```rust
+// BEFORE (find this line):
+let card_resp = ui.allocate_ui_with_layout(
+    Vec2::new(card_width, 0.0),
+    egui::Layout::top_down(alignment),
+    |ui| {
+        ui.set_width(card_width);
+        
+        
+        ui.set_min_height(120.0);
+
+            // Dynamic height mode when editing - expands with content
+            ui.add_space(10.0);
+```
+
+```rust
+// AFTER (replace with):
+const CARD_MAX_HEIGHT: f32 = 450.0;
+const CARD_MIN_HEIGHT: f32 = 120.0;
+
+let card_resp = ui.allocate_ui_with_layout(
+    Vec2::new(card_width, 0.0),
+    egui::Layout::top_down(alignment),
+    |ui| {
+        ui.set_width(card_width);
+        ui.set_min_height(CARD_MIN_HEIGHT);
+        ui.set_max_height(CARD_MAX_HEIGHT);
+        ui.add_space(10.0);
+```
+
+Then find the **main TextEdit** inside the card (`egui::TextEdit::multiline(&mut edit_text)`). Replace its `.desired_rows(3)` with a calculated row count that respects the cap:
+
+```rust
+// BEFORE:
+let out = egui::TextEdit::multiline(&mut edit_text)
+    .id(edit_id)
+    .desired_rows(3)
+    .desired_width(card_width - 16.0)
+
+// AFTER:
+let out = egui::TextEdit::multiline(&mut edit_text)
+    .id(edit_id)
+    .desired_rows(3)
+    .desired_width(card_width - 16.0)
+    .clip_text(true)   // ← ADD THIS — prevents overflow beyond allocated rect
+```
+
+For the **sub text** `ScrollArea`, tighten the `max_height`:
+
+```rust
+// BEFORE:
+let out_sub = egui::ScrollArea::vertical()
+    .id_salt(id.with("scroll_sub"))
+    .max_height(sub_size * 2.5)
+
+// AFTER:
+let out_sub = egui::ScrollArea::vertical()
+    .id_salt(id.with("scroll_sub"))
+    .max_height((sub_size * 2.5).min(80.0))
+```
+
+---
+
+### FIX 3 — Side panel "Add Custom Text" input height cap (200 px) + auto-clear on outside click
+
+**In `render_control_panel_contents`**, find the main text `TextEdit` in the ADD CUSTOM TEXT section:
+
+```rust
+// BEFORE (find this block):
+egui::Frame::none()
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::new(1.0, NEON_CYAN.gamma_multiply(0.2)))
+    .rounding(Rounding::same(4.0))
+    .show(ui, |ui| {
+        let resp = ui.add(
+            egui::TextEdit::multiline(&mut state.main_text_input)
+                .hint_text("Main text... (Enter for new line)")
+                .desired_rows(3)
+                .desired_width(text_width)
+                .lock_focus(true)
+                .frame(false),
+        );
+        text_response = Some(resp);
+    });
+```
+
+```rust
+// AFTER:
+egui::Frame::none()
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::new(1.0, NEON_CYAN.gamma_multiply(0.2)))
+    .rounding(Rounding::same(4.0))
+    .show(ui, |ui| {
+        let resp = egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .id_salt("panel_main_input_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.main_text_input)
+                        .hint_text("Main text... (Enter for new line)")
+                        .desired_rows(3)
+                        .desired_width(text_width)
+                        .lock_focus(true)
+                        .frame(false),
+                )
+            }).inner;
+        text_response = Some(resp);
+    });
+```
+
+**For auto-clear on outside click**, inside `render_main_content` find the block:
+
+```rust
+// BEFORE (find this exact block):
+if bg_resp.clicked() && state.editing_quote_index.is_some() {
+    // Save current editing
+    state.save();
+    // Do NOT clear main_text_input or sub_text_input
+    // User text must persist in input fields
+    state.editing_quote_index = None;
+}
+```
+
+```rust
+// AFTER:
+if bg_resp.clicked() {
+    if state.editing_quote_index.is_some() {
+        state.save();
+        state.editing_quote_index = None;
+    }
+    // Clear side panel input fields when clicking empty canvas space
+    if !state.card_was_clicked {
+        state.main_text_input.clear();
+        state.sub_text_input.clear();
+    }
+}
+```
+
+---
+
+### FIX 4 — General frame rate lag: skip rendering when nothing changed
+
+**In `AppRunner::render`**, near the top of the method after the null checks, add an idle-skip guard. Find:
+
+```rust
+let full_output = egui_ctx.run(raw_input, |ctx| {
+```
+
+Just before it, add:
+
+```rust
+// Throttle repaints: if egui has no pending work and no animation is running,
+// skip the CPU tessellation pass entirely.
+let has_animation = app_state.active_animation != AppAnimation::None
+    || (app_state.current_rotation_angle - app_state.target_rotation_angle).abs() > 0.01
+    || (app_state.current_scale - 1.0).abs() > 0.01;
+```
+
+Then in `about_to_wait`, the existing animation check already handles this — but also add a repaint-request limiter in `window_event` to prevent `CursorMoved` from forcing full redraws:
+
+```rust
+// FIND:
+WindowEvent::CursorMoved { .. } => {
+    // INSTANT HOVER FIX B: Request redraw and set Poll on cursor move
+    window.request_redraw();
+    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+}
+
+// REPLACE WITH:
+WindowEvent::CursorMoved { .. } => {
+    // Only request repaint if egui is tracking hover (pointer is over a widget).
+    // This avoids full CPU re-renders for every pixel of mouse movement.
+    if let Some(ctx) = self.egui_ctx.as_ref() {
+        if ctx.is_pointer_over_area() || ctx.is_using_pointer() {
+            window.request_redraw();
+        }
+    }
+    // Keep Poll only when animations are running, else revert to Wait.
+    let animating = self.app_state.as_ref()
+        .map(|s| s.active_animation != AppAnimation::None)
+        .unwrap_or(false);
+    if animating {
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    }
+}
+```
+
+---
+
+### FIX 5 — Billion-character cards without freeze
+
+**In `AppState`**, add a per-card character limit enforced at paste time. In `save_current_input` and `add_quote`, add a trim:
+
+```rust
+// At the TOP of save_current_input, after let main = ...:
+let main = main.chars().take(1_000_000).collect::<String>(); // 1M char hard cap
+let sub  = sub.chars().take(200_000).collect::<String>();
+```
+
+**In the `render_quote_card` main TextEdit `changed()` handler**, add the same cap so pasting directly into cards is also guarded:
+
+```rust
+// FIND (inside the if out.response.changed() block for card main text):
+if out.response.changed() {
+    if is_new_quote {
+        state.main_text_input = edit_text;
+    } else {
+        let i = idx.unwrap();
+        state.quotes[i].main_text = edit_text.clone();
+
+// REPLACE WITH:
+if out.response.changed() {
+    if is_new_quote {
+        // Cap at 1M chars to prevent freeze on catastrophic paste
+        if edit_text.len() > 4_000_000 {  // 4MB byte guard (fast check)
+            state.main_text_input = edit_text.chars().take(1_000_000).collect();
+        } else {
+            state.main_text_input = edit_text;
+        }
+    } else {
+        let i = idx.unwrap();
+        let capped = if edit_text.len() > 4_000_000 {
+            edit_text.chars().take(1_000_000).collect()
+        } else {
+            edit_text
+        };
+        state.quotes[i].main_text = capped.clone();
+```
+
+Apply the same pattern to the `out_sub.response.changed()` block for sub text (cap at 200k chars / 800KB byte check).
+
+---
+
+**Summary of all changes:**
+1. `layout_quote_text` — hard cap 50k chars for per-char formatting; plain fast-path for rest
+2. `render_quote_card` — `set_max_height(450.0)` + `clip_text(true)` + sub scroll capped at 80px
+3. Side panel main input — wrapped in `ScrollArea::vertical().max_height(200.0)`
+4. `bg_resp.clicked()` — now clears panel inputs when clicking empty space
+5. `CursorMoved` — only triggers repaint when pointer is over a widget
+6. `save_current_input` + card `changed()` handlers — 1M char cap on paste

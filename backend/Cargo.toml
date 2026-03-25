@@ -17,8 +17,8 @@ tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"]
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
 
-# Database - PostgreSQL (cloud)
-sqlx = { version = "0.7", features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate", "tls-rustls"] }
+# Database - PostgreSQL (cloud) + SQLite (local)
+sqlx = { version = "0.7", features = ["runtime-tokio", "postgres", "sqlite", "uuid", "chrono", "migrate", "tls-rustls"] }
 
 # CRDT for conflict-free sync
 yrs = "0.21"

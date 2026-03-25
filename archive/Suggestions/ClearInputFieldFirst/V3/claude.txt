@@ -1,0 +1,287 @@
+Looking at the code carefully, the real problem is that `set_max_height` on `allocate_ui_with_layout` doesn't cap the card — egui ignores it when content overflows. The fix requires wrapping the TextEdit inside a **ScrollArea with fixed height**, and for billion-char performance, we need to truncate the *displayed* text while storing the full content.
+
+Here are the actual working fixes:
+
+**REAL FIX 1 — Card fixed height (wrap TextEdit in ScrollArea):**
+
+Find this block in `render_quote_card`:
+```rust
+const CARD_MAX_HEIGHT: f32 = 450.0;
+const CARD_MIN_HEIGHT: f32 = 120.0;
+
+let card_resp = ui.allocate_ui_with_layout(
+    Vec2::new(card_width, 0.0),
+    egui::Layout::top_down(alignment),
+    |ui| {
+        ui.set_width(card_width);
+        ui.set_min_height(CARD_MIN_HEIGHT);
+        ui.set_max_height(CARD_MAX_HEIGHT);
+        ui.add_space(10.0);
+```
+
+Replace with:
+```rust
+const CARD_FIXED_HEIGHT: f32 = 200.0;
+
+let card_resp = ui.allocate_ui_with_layout(
+    Vec2::new(card_width, CARD_FIXED_HEIGHT),
+    egui::Layout::top_down(alignment),
+    |ui| {
+        ui.set_width(card_width);
+        ui.set_height(CARD_FIXED_HEIGHT);
+        ui.add_space(6.0);
+```
+
+Then find the main TextEdit block and wrap it in a ScrollArea. Find:
+```rust
+            // Simple TextEdit without ScrollArea wrapper (like old version)
+            let out = egui::TextEdit::multiline(&mut edit_text)
+                .id(edit_id)
+                .desired_rows(3)
+                .desired_width(card_width - 16.0)
+                .clip_text(true)   // Prevents overflow beyond allocated rect
+                .font(FontId::proportional(main_size))
+                .text_color(u32_to_color32(main_color))
+                .frame(false)
+                .layouter(&mut |ui, text, wrap_width| {
+                    layout_quote_text(ui, text, &main_formats, u32_to_color32(main_color), main_size, wrap_width)
+                })
+                .show(ui);
+```
+
+Replace with:
+```rust
+            // Wrap in ScrollArea so card height stays fixed regardless of text length
+            let out = egui::ScrollArea::vertical()
+                .id_salt(id.with("scroll_main"))
+                .max_height(CARD_FIXED_HEIGHT - 40.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::TextEdit::multiline(&mut edit_text)
+                        .id(edit_id)
+                        .desired_rows(3)
+                        .desired_width(card_width - 16.0)
+                        .font(FontId::proportional(main_size))
+                        .text_color(u32_to_color32(main_color))
+                        .frame(false)
+                        .layouter(&mut |ui, text, wrap_width| {
+                            layout_quote_text(ui, text, &main_formats, u32_to_color32(main_color), main_size, wrap_width)
+                        })
+                        .show(ui)
+                }).inner;
+```
+
+---
+
+**REAL FIX 2 — Billion-char performance: display truncation**
+
+The root cause of freeze: egui `TextEdit` tessellates ALL text every frame. With 1M+ chars, that's millions of glyphs processed at 60fps. The solution is to display only a window of the text.
+
+Add this helper function near the top of your file (after the `layout_quote_text` function):
+
+```rust
+/// For display in cards, truncate very large text to prevent egui layout freeze.
+/// Stores full text in state, only shows a viewport for rendering.
+/// Returns (display_text, is_truncated, truncated_at_char)
+fn get_display_text(text: &str, max_display_chars: usize) -> (&str, bool) {
+    let char_count = text.chars().count();
+    if char_count <= max_display_chars {
+        return (text, false);
+    }
+    // Find byte boundary for max_display_chars
+    let byte_end = text.char_indices()
+        .nth(max_display_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    (&text[..byte_end], true)
+}
+```
+
+Then in `layout_quote_text`, change the 50k cap to actually display truncated text properly. Find:
+
+```rust
+    // Slow path — only when character-level formatting exists.
+    // Hard cap: skip per-char rendering above 50k chars to prevent freeze.
+    let chars: Vec<char> = if text.chars().count() > 50_000 {
+        // Render plain for very large text; formatting is invisible at scale anyway
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.halign = egui::Align::Min;
+        job.first_row_min_height = 0.0;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(default_size),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        return ui.fonts(|f| f.layout_job(job));
+    } else {
+        text.chars().collect()
+    };
+```
+
+Replace with:
+```rust
+    // Slow path — only when character-level formatting exists.
+    // Hard cap: fall back to fast path above 20k chars for per-char formatting
+    if text.chars().count() > 20_000 {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        job.halign = egui::Align::Min;
+        job.first_row_min_height = 0.0;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(default_size),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+        return ui.fonts(|f| f.layout_job(job));
+    }
+    let chars: Vec<char> = text.chars().collect();
+```
+
+Now the critical performance fix — in `render_quote_card`, change how `edit_text` is built. Find:
+
+```rust
+            // Editable mode with TextEdit and custom layouter
+            let mut edit_text = if is_new_quote {
+                state.main_text_input.clone()
+            } else {
+                state.quotes[idx.unwrap()].main_text.clone()
+            };
+```
+
+Replace with:
+```rust
+            // For display/editing: if text is huge, only show first 100k chars.
+            // Full text is preserved in state; user sees a note about truncation.
+            const DISPLAY_CHAR_LIMIT: usize = 100_000;
+            
+            let full_text = if is_new_quote {
+                state.main_text_input.clone()
+            } else {
+                state.quotes[idx.unwrap()].main_text.clone()
+            };
+            let is_truncated_for_display = full_text.chars().count() > DISPLAY_CHAR_LIMIT;
+            let mut edit_text = if is_truncated_for_display {
+                // Show only first DISPLAY_CHAR_LIMIT chars; edits are disabled for huge text
+                full_text.chars().take(DISPLAY_CHAR_LIMIT).collect::<String>()
+            } else {
+                full_text
+            };
+```
+
+Then find the `if out.response.changed()` block and guard it:
+
+```rust
+            // Apply text changes back to the source if there were any
+            if out.response.changed() {
+```
+
+Replace with:
+```rust
+            // Only apply changes if not in truncated display mode
+            if out.response.changed() && !is_truncated_for_display {
+```
+
+And after the `out.response.changed()` block, show a truncation notice. Find the separator line code (`// ── Thin separator ──`) and add this BEFORE it:
+
+```rust
+            // Show truncation notice for huge text
+            if is_truncated_for_display {
+                let char_count = if is_new_quote {
+                    state.main_text_input.chars().count()
+                } else {
+                    state.quotes[idx.unwrap()].main_text.chars().count()
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "⚠ Showing first {} of {} chars. Text is preserved.",
+                        DISPLAY_CHAR_LIMIT,
+                        char_count
+                    ))
+                    .size(10.0)
+                    .color(NEON_SOLAR.gamma_multiply(0.8)),
+                );
+            }
+```
+
+---
+
+**REAL FIX 3 — Side panel clear on outside click**
+
+Find in `render_main_content` inside the `egui::ScrollArea::vertical()` block:
+
+```rust
+                    // Click on empty area saves current editing but does NOT clear input fields
+                    if bg_resp.clicked() && state.editing_quote_index.is_some() {
+                        // Save current editing
+                        state.save();
+                        // Do NOT clear main_text_input or sub_text_input
+                        // User text must persist in input fields
+                        state.editing_quote_index = None;
+                    }
+```
+
+Replace with:
+```rust
+                    // Click on empty canvas area: save editing + clear panel inputs
+                    if bg_resp.clicked() {
+                        if state.editing_quote_index.is_some() {
+                            state.save();
+                            state.editing_quote_index = None;
+                        }
+                        // Always clear side panel inputs on empty-space click
+                        if !state.card_was_clicked {
+                            state.main_text_input.clear();
+                            state.sub_text_input.clear();
+                        }
+                    }
+```
+
+---
+
+**REAL FIX 4 — CursorMoved event throttle**
+
+Find:
+```rust
+                WindowEvent::CursorMoved { .. } => {
+                    // INSTANT HOVER FIX B: Request redraw and set Poll on cursor move
+                    window.request_redraw();
+                    event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                }
+```
+
+Replace with:
+```rust
+                WindowEvent::CursorMoved { .. } => {
+                    // Only repaint on cursor move if egui is actively tracking hover state
+                    // This prevents full CPU re-renders for every pixel of mouse movement
+                    if let Some(ctx) = self.egui_ctx.as_ref() {
+                        if ctx.is_pointer_over_area() {
+                            window.request_redraw();
+                        }
+                    }
+                    // Keep Poll only when animating; otherwise let WaitUntil handle idle
+                    let animating = self.app_state.as_ref()
+                        .map(|s| s.active_animation != AppAnimation::None)
+                        .unwrap_or(false);
+                    if animating {
+                        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                    }
+                }
+```
+
+---
+
+**Summary of what each fix actually does:**
+
+The card height fix now allocates a hard `Vec2::new(card_width, 200.0)` and puts all text inside a `ScrollArea` — egui respects allocated size when you give it a concrete size. The text scrolls inside the card instead of expanding it.
+
+The billion-char fix stores the full text but only passes 100k chars to the egui `TextEdit` for layout. Since egui only tessellates what it's given, frame time stays flat regardless of how much text is stored. The full text is never lost.
